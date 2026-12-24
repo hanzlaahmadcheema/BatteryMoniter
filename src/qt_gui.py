@@ -7,6 +7,11 @@ import pathlib
 from pathlib import Path
 from typing import Any, Dict
 
+import time
+if __package__:
+    from .charge_history import ChargeHistory, history_path, valid_level
+else:
+    from charge_history import ChargeHistory, history_path, valid_level
 import psutil
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QPalette, QColor, QFont
@@ -259,6 +264,7 @@ class MainWindow(QMainWindow):
         grid.setVerticalSpacing(12)
 
         self.battery_percent_lbl = make_kpi_label("--%")
+        self.battery_percent_lbl.setWordWrap(True)
         self.battery_bar = QProgressBar()
         self.battery_bar.setRange(0, 100)
         self.battery_bar.setValue(0)
@@ -268,15 +274,23 @@ class MainWindow(QMainWindow):
         v1 = QVBoxLayout(battery_card_content)
         v1.addWidget(self.battery_percent_lbl)
         v1.addWidget(self.battery_bar)
-        v1.addWidget(make_subkpi_label("Current charge"))
+        self.level_detail = make_subkpi_label("Current charge")
+        self.level_detail.setWordWrap(True)
+        v1.addWidget(self.level_detail)
 
         grid.addWidget(make_card("🔋 Battery", battery_card_content), 0, 0)
 
         self.status_value_lbl = make_kpi_label("Unknown")
         grid.addWidget(make_card("⚡ Status", self.status_value_lbl), 0, 1)
 
+        self.history = ChargeHistory.load(history_path(), time.time())
         self.time_value_lbl = make_kpi_label("--")
-        grid.addWidget(make_card("⏱️ Time Estimate", self.time_value_lbl), 0, 2)
+        self.time_value_lbl.setWordWrap(True)
+        self.time_detail = make_subkpi_label("")
+        self.time_detail.setWordWrap(True)
+        time_card = make_card("⏱️ Time Estimate", self.time_value_lbl)
+        time_card.layout().insertWidget(2, self.time_detail)
+        grid.addWidget(time_card, 0, 2)
 
         self.power_value_lbl = make_kpi_label("Unknown")
         grid.addWidget(make_card("🔌 Power Source", self.power_value_lbl), 1, 0)
@@ -292,53 +306,92 @@ class MainWindow(QMainWindow):
         root.addStretch(1)
         self.update_dashboard()
 
+    def show_time(self, value, detail=""):
+        self.time_value_lbl.setText(value)
+        self.time_detail.setText(detail)
+
     def update_dashboard(self):
+        paused = self.settings.get("advanced", {}).get("paused", False)
+        self.monitor_state_lbl.setText("Paused" if paused else "Active")
+        now = time.time()
         try:
             battery = psutil.sensors_battery()
-            if battery is None:
-                self.battery_percent_lbl.setText("N/A")
-                self.battery_bar.setValue(0)
-                self.status_value_lbl.setText("No battery")
-                self.time_value_lbl.setText("--")
-                self.power_value_lbl.setText("--")
+        except (OSError, psutil.Error, RuntimeError):
+            battery = None
+            status = "Read error"
+        else:
+            status = "No battery"
+
+        if battery is None or battery.power_plugged is None:
+            self.history = ChargeHistory()
+            self.level_detail.setText("Waiting for a battery reading")
+            self.battery_percent_lbl.setText("--")
+            self.battery_bar.setValue(0)
+            self.status_value_lbl.setText(status if battery is None else "Power unknown")
+            self.power_value_lbl.setText("--")
+            self.show_time("Retrying…", "Cannot read battery or power data.")
+            return
+
+        plugged = battery.power_plugged
+        self.power_value_lbl.setText("AC Power Connected" if plugged else "Running on Battery")
+        self.status_value_lbl.setText("Plugged in" if plugged else "On Battery")
+        measured = valid_level(battery.percent)
+        if measured:
+            self.history.record(now, battery.percent, plugged)
+            pct = int(battery.percent)
+        else:
+            pct = self.history.project(now, plugged)
+
+        if pct is None:
+            self.level_detail.setText("Waiting for a battery reading")
+            self.battery_percent_lbl.setText("--")
+            self.battery_bar.setValue(0)
+        else:
+            self.level_detail.setText("Current charge" if measured else
+                                      "No live reading. Based on recent changes.")
+            self.battery_percent_lbl.setText(f"{pct}%" if measured else f"Estimated {pct}%")
+            self.battery_bar.setValue(pct)
+            if pct <= 20:
+                self.battery_bar.setStyleSheet("QProgressBar::chunk{background-color:#c62828;border-radius:6px}")
+            elif pct <= 30:
+                self.battery_bar.setStyleSheet("QProgressBar::chunk{background-color:#ef6c00;border-radius:6px}")
+            elif pct >= 80:
+                self.battery_bar.setStyleSheet("QProgressBar::chunk{background-color:#2e7d32;border-radius:6px}")
             else:
-                pct = int(battery.percent)
-                self.battery_percent_lbl.setText(f"{pct}%")
-                self.battery_bar.setValue(pct)
+                self.battery_bar.setStyleSheet("QProgressBar::chunk{background-color:#1976d2;border-radius:6px}")
 
-                if pct <= 20:
-                    self.battery_bar.setStyleSheet("QProgressBar::chunk{background-color:#c62828;border-radius:6px}")
-                elif pct <= 30:
-                    self.battery_bar.setStyleSheet("QProgressBar::chunk{background-color:#ef6c00;border-radius:6px}")
-                elif pct >= 80:
-                    self.battery_bar.setStyleSheet("QProgressBar::chunk{background-color:#2e7d32;border-radius:6px}")
+        if plugged and pct == 100:
+            self.status_value_lbl.setText("Fully Charged")
+            self.show_time("Full")
+            return
+
+        # Windows can return unknown (-1) as an unsigned DWORD.
+        seconds = battery.secsleft
+        system = "Windows" if os.name == "nt" else "System"
+        if not plugged and isinstance(seconds, (int, float)) and 0 < seconds < 0xFFFFFFFF:
+            detail = f"{system} estimate"
+        else:
+            rate = self.history.rate(now, plugged)
+            if pct is None:
+                self.show_time("Retrying…", "Cannot read the battery level.")
+                return
+            if rate is None:
+                if plugged:
+                    self.show_time("Measuring…", "Tracking how fast the battery charges.")
                 else:
-                    self.battery_bar.setStyleSheet("QProgressBar::chunk{background-color:#1976d2;border-radius:6px}")
+                    self.show_time("Learning usage…", f"No {system} estimate yet. Tracking battery drain.")
+                return
+            if plugged:
+                self.status_value_lbl.setText("Charging")
+                seconds = (100 - pct) / rate
+                detail = "Estimated from recent charging"
+            else:
+                seconds = pct / -rate
+                detail = "Estimated from recent battery use"
 
-                if battery.power_plugged:
-                    self.power_value_lbl.setText("AC Power Connected")
-                    if pct >= 99:
-                        self.status_value_lbl.setText("Fully Charged")
-                        self.time_value_lbl.setText("100%")
-                    else:
-                        self.status_value_lbl.setText("Charging")
-                        remaining_percent = 100 - pct
-                        hours = remaining_percent / 50
-                        self.time_value_lbl.setText(f"~{int(hours)}h {int((hours % 1) * 60)}m to full")
-                else:
-                    self.power_value_lbl.setText("Running on Battery")
-                    self.status_value_lbl.setText("On Battery")
-                    # Windows may return unknown (-1) as an unsigned DWORD.
-                    if 0 < battery.secsleft < 0xFFFFFFFF:
-                        hours, mins = divmod(battery.secsleft // 60, 60)
-                        self.time_value_lbl.setText(f"{hours}h {mins}m remaining")
-                    else:
-                        self.time_value_lbl.setText("Unavailable")
-
-            paused = bool(self.settings.get("advanced", {}).get("paused", False))
-            self.monitor_state_lbl.setText("Paused" if paused else "Active")
-        except Exception:
-            self.status_value_lbl.setText("Error")
+        hours, mins = divmod(int(seconds) // 60, 60)
+        duration = f"{hours}h {mins}m" if hours else (f"{mins}m" if mins else "<1m")
+        self.show_time(duration + (" to full" if plugged else " remaining"), detail)
 
     def _init_monitoring(self):
         layout = QVBoxLayout(self.monitoring_tab)

@@ -1,6 +1,10 @@
 import sys
 import os
 import time
+if __package__:
+    from .charge_history import ChargeHistory, history_path, valid_level
+else:
+    from charge_history import ChargeHistory, history_path, valid_level
 
 if sys.stdout is None:
     try:
@@ -358,6 +362,7 @@ app_settings: Dict[str, Any] = {}
 config_last_modified: float = 0.0
 
 rate_samples = deque(maxlen=180)
+charge_history = ChargeHistory()
 ema_rate_per_min = 0.0
 snooze_until_ts = 0.0
 last_alert_percent = None
@@ -1423,6 +1428,12 @@ def run_monitoring(interval: int = 60):
                 time.sleep(min_interval)
                 continue
 
+            if not valid_level(battery.percent):
+                current_status = "Waiting for battery level"
+                time.sleep(min_interval)
+                continue
+            charge_history.record(current_ts, battery.percent, battery.power_plugged)
+            charge_history.save(history_path())
             current_battery_percent = int(battery.percent)
             charging_status = "Charging" if battery.power_plugged else "Not Charging"
             current_status = f"Battery: {current_battery_percent}% ({charging_status})"

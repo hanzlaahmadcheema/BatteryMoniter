@@ -4,6 +4,12 @@ A comprehensive, lightweight battery monitoring solution for Windows with system
 
 ---
 
+## How battery estimates work
+
+Windows sometimes reports an unknown runtime that older versions displayed as 1,193,046 hours. The dashboard uses a valid Windows estimate first. Otherwise, it estimates runtime from recent discharge. Time to full uses the observed charging rate because charging speed varies.
+
+The service keeps up to 15 minutes of readings locally. Estimates need at least five minutes and a two-point change in the same direction. Switching power sources resets the history. The dashboard shows a measured level as **89%**. If the level briefly goes missing, **Estimated 89%** marks a projection for up to two minutes. Alerts never use projected levels.
+
 ## 🌟 Features
 
 - **Real-time Monitoring**: Tracks battery percentage, charging state, remaining run/charge time estimates, and discharge rates.
