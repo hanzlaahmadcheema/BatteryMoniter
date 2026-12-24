@@ -328,12 +328,12 @@ class MainWindow(QMainWindow):
                 else:
                     self.power_value_lbl.setText("Running on Battery")
                     self.status_value_lbl.setText("On Battery")
-                    if battery.secsleft > 0 and battery.secsleft != psutil.POWER_TIME_UNLIMITED:
-                        hours = battery.secsleft / 3600
-                        mins = int((battery.secsleft % 3600) / 60)
-                        self.time_value_lbl.setText(f"{int(hours)}h {mins}m remaining")
+                    # Windows may return unknown (-1) as an unsigned DWORD.
+                    if 0 < battery.secsleft < 0xFFFFFFFF:
+                        hours, mins = divmod(battery.secsleft // 60, 60)
+                        self.time_value_lbl.setText(f"{hours}h {mins}m remaining")
                     else:
-                        self.time_value_lbl.setText("--")
+                        self.time_value_lbl.setText("Unavailable")
 
             paused = bool(self.settings.get("advanced", {}).get("paused", False))
             self.monitor_state_lbl.setText("Paused" if paused else "Active")
