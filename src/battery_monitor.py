@@ -1,6 +1,10 @@
 import sys
 import os
 import time
+if __package__:
+    from .charge_history import ChargeHistory, history_path, valid_level
+else:
+    from charge_history import ChargeHistory, history_path, valid_level
 
 if sys.stdout is None:
     try:
@@ -82,6 +86,25 @@ def get_startup_file_path() -> Optional[Path]:
     return None
 
 
+def _windows_startup_vbs_path(appdata: Optional[str] = None) -> Optional[str]:
+    """Return the Windows Startup-folder VBS launcher path, if APPDATA is known.
+
+    Built with os.path.join rather than Path: Path() picks its flavour from
+    os.name, so code (or a test) that simulates Windows by setting
+    os.name = "nt" on Linux/macOS would get a WindowsPath, which cannot be
+    instantiated off Windows and would silently break VBS registration.
+    os.path.join produces the same path on real Windows.
+    """
+    if appdata is None:
+        appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return None
+    return os.path.join(
+        appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup",
+        "HABatteryMonitor.vbs",
+    )
+
+
 def is_startup_enabled() -> bool:
     """Check if application is registered to run on system startup across Windows, Linux, macOS."""
     if os.name == "nt":
@@ -96,10 +119,9 @@ def is_startup_enabled() -> bool:
 
         vbs_enabled = False
         try:
-            appdata = os.environ.get("APPDATA")
-            if appdata:
-                vbs_path = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "HABatteryMonitor.vbs"
-                vbs_enabled = vbs_path.exists()
+            vbs_path = _windows_startup_vbs_path()
+            if vbs_path:
+                vbs_enabled = os.path.exists(vbs_path)
         except Exception:
             pass
 
@@ -122,6 +144,7 @@ def set_startup_enabled(enable: bool) -> bool:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_STARTUP_KEY, 0, winreg.KEY_SET_VALUE) as key:
                 if enable:
                     if getattr(sys, "frozen", False):
+                        python_bin = sys.executable
                         cmd = f'"{sys.executable}"'
                     else:
                         python_bin = sys.executable
@@ -163,18 +186,20 @@ def set_startup_enabled(enable: bool) -> bool:
 
                     # Dual-channel startup: Also create silent launcher VBS in Windows Startup folder
                     try:
-                        appdata = os.environ.get("APPDATA")
-                        if appdata:
-                            startup_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-                            if startup_dir.exists():
-                                vbs_path = startup_dir / "HABatteryMonitor.vbs"
-                                vbs_content = (
-                                    'Set WshShell = CreateObject("WScript.Shell")\r\n'
-                                    f'WshShell.Run """{python_bin}"" ""{launcher_path}"" --service", 0, False\r\n'
-                                    'Set WshShell = Nothing\r\n'
-                                )
-                                vbs_path.write_text(vbs_content, encoding="utf-8")
-                                log_message("Windows Startup folder VBS launcher registered", "INFO")
+                        vbs_path = _windows_startup_vbs_path()
+                        if vbs_path and os.path.isdir(os.path.dirname(vbs_path)):
+                            if getattr(sys, "frozen", False):
+                                vbs_run = f'""{python_bin}"" --service'
+                            else:
+                                vbs_run = f'""{python_bin}"" ""{launcher_path}"" --service'
+                            vbs_content = (
+                                'Set WshShell = CreateObject("WScript.Shell")\r\n'
+                                f'WshShell.Run "{vbs_run}", 0, False\r\n'
+                                'Set WshShell = Nothing\r\n'
+                            )
+                            with open(vbs_path, "w", encoding="utf-8") as vbs_file:
+                                vbs_file.write(vbs_content)
+                            log_message("Windows Startup folder VBS launcher registered", "INFO")
                     except Exception as ve:
                         log_message(f"Startup folder VBS registration notice: {ve}", "DEBUG")
                 else:
@@ -185,12 +210,10 @@ def set_startup_enabled(enable: bool) -> bool:
                         pass
 
                     try:
-                        appdata = os.environ.get("APPDATA")
-                        if appdata:
-                            vbs_path = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "HABatteryMonitor.vbs"
-                            if vbs_path.exists():
-                                vbs_path.unlink()
-                                log_message("Windows Startup folder VBS launcher removed", "INFO")
+                        vbs_path = _windows_startup_vbs_path()
+                        if vbs_path and os.path.exists(vbs_path):
+                            os.unlink(vbs_path)
+                            log_message("Windows Startup folder VBS launcher removed", "INFO")
                     except Exception:
                         pass
             return True
@@ -299,14 +322,13 @@ def check_and_repair_startup_registration() -> bool:
 
         vbs_found = False
         try:
-            appdata = os.environ.get("APPDATA")
-            if appdata:
-                vbs_path = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "HABatteryMonitor.vbs"
-                if vbs_path.exists():
-                    vbs_found = True
-                    vbs_text = vbs_path.read_text(encoding="utf-8", errors="ignore").lower()
-                    if current_dir not in vbs_text or "--service" not in vbs_text:
-                        needs_repair = True
+            vbs_path = _windows_startup_vbs_path()
+            if vbs_path and os.path.exists(vbs_path):
+                vbs_found = True
+                with open(vbs_path, encoding="utf-8", errors="ignore") as vbs_file:
+                    vbs_text = vbs_file.read().lower()
+                if current_dir not in vbs_text or "--service" not in vbs_text:
+                    needs_repair = True
         except Exception:
             pass
 
@@ -358,6 +380,7 @@ app_settings: Dict[str, Any] = {}
 config_last_modified: float = 0.0
 
 rate_samples = deque(maxlen=180)
+charge_history = ChargeHistory()
 ema_rate_per_min = 0.0
 snooze_until_ts = 0.0
 last_alert_percent = None
@@ -1423,6 +1446,12 @@ def run_monitoring(interval: int = 60):
                 time.sleep(min_interval)
                 continue
 
+            if not valid_level(battery.percent):
+                current_status = "Waiting for battery level"
+                time.sleep(min_interval)
+                continue
+            charge_history.record(current_ts, battery.percent, battery.power_plugged)
+            charge_history.save(history_path())
             current_battery_percent = int(battery.percent)
             charging_status = "Charging" if battery.power_plugged else "Not Charging"
             current_status = f"Battery: {current_battery_percent}% ({charging_status})"
